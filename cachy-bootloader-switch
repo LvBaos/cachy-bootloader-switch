@@ -1,0 +1,559 @@
+#!/usr/bin/env bash
+# cachy-bootloader-switch — switch the UEFI bootloader on CachyOS
+# Supports: grub | systemd-boot | limine | refind
+#
+# Author:  LvBaos (https://github.com/LvBaos)
+# Credits: written with the assistance of Claude (Anthropic).
+#          Built for CachyOS / Arch Linux. All credit for the bootloaders
+#          themselves goes to the GRUB, systemd-boot, Limine and rEFInd projects.
+#
+# License: GPL-3.0-or-later
+set -Eeuo pipefail
+
+readonly VERSION="1.1.0"
+readonly PROG="cachy-bootloader-switch"
+readonly BACKUP_ROOT="/var/backups/${PROG}"
+readonly GRUB_ID="CachyOS"
+readonly MARKER="# managed-by: cachy-bootloader-switch"
+readonly TARGETS=(grub systemd-boot limine refind)
+readonly CREDITS="$PROG $VERSION — GPL-3.0-or-later
+Author: LvBaos — https://github.com/LvBaos
+Written with the assistance of Claude (Anthropic).
+Built for CachyOS / Arch Linux.
+Bootloaders: GRUB, systemd-boot, Limine and rEFInd — thanks to their authors."
+
+ASSUME_YES=0
+DRY_RUN=0
+CLEANUP=0
+PURGE=0
+ESP=""
+ESP_DISK=""
+ESP_PART=""
+BACKUP_FILE=""
+
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+  C_R=$'\e[31m' C_G=$'\e[32m' C_Y=$'\e[33m' C_0=$'\e[0m'
+else
+  C_R="" C_G="" C_Y="" C_0=""
+fi
+
+info() { printf '%s==>%s %s\n' "$C_G" "$C_0" "$*"; }
+warn() { printf '%s==> WARNING:%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()  { printf '%s==> ERROR:%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
+
+on_error() {
+  local rc=$1 line=$2
+  warn "Command failed (line $line, exit code $rc)."
+  if [[ -n $BACKUP_FILE && -n $ESP && $DRY_RUN -eq 0 ]]; then
+    warn "You can restore the ESP with: tar -C '$ESP' -xpf '$BACKUP_FILE'"
+    warn "If the machine cannot boot: boot a CachyOS live USB, mount the ESP and run the command above."
+  fi
+}
+trap 'on_error $? $LINENO' ERR
+
+usage() {
+  cat <<EOF
+$PROG $VERSION — switch the UEFI bootloader on CachyOS
+
+Usage:
+  $PROG                       Interactive menu
+  $PROG status                Show the current / installed bootloaders
+  $PROG switch <target> [options]
+  $PROG backup                Only back up the ESP and the UEFI boot variables
+  $PROG regen                 Regenerate entries (systemd-boot/Limine files managed by this tool)
+
+Targets: grub | systemd-boot | limine | refind
+
+Options:
+  -y, --yes        Do not ask for confirmation
+  -n, --dry-run    Only print the commands that would run, change nothing
+      --cleanup    After switching, remove the other bootloaders from the ESP/NVRAM
+      --purge      Like --cleanup, and also uninstall the old bootloader's pacman packages
+      --esp PATH   ESP mount point (default: auto-detect /efi, /boot/efi, /boot)
+      --credits    Show credits
+  -h, --help       Show this help
+  -V, --version    Show the version
+
+Tip: run "$PROG switch <target> --dry-run" first.
+EOF
+}
+
+run() {
+  if ((DRY_RUN)); then
+    printf '  [dry-run] '
+    printf '%q ' "$@"
+    echo
+  else
+    "$@"
+  fi
+}
+
+# write_file <path>  (content is read from stdin)
+write_file() {
+  local path=$1
+  if ((DRY_RUN)); then
+    echo "  [dry-run] write $path:"
+    sed 's/^/      | /'
+  else
+    mkdir -p "$(dirname "$path")"
+    cat >"$path"
+  fi
+}
+
+confirm() {
+  ((ASSUME_YES)) && return 0
+  local ans
+  read -r -p "$1 [y/N] " ans || return 1
+  case ${ans,,} in y|yes) return 0 ;; *) return 1 ;; esac
+}
+
+need_root() { [[ $EUID -eq 0 ]] || die "Root privileges required. Run: sudo $PROG ..."; }
+need_uefi() { [[ -d /sys/firmware/efi ]] || die "The system is booted in BIOS/Legacy mode — this tool only supports UEFI."; }
+pkg_install() { run pacman -S --needed --noconfirm "$@"; }
+
+secure_boot_on() {
+  local f=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+  [[ -r $f ]] && [[ $(od -An -t u1 -j4 -N1 "$f" | tr -d ' ') == 1 ]]
+}
+
+# ---------------------------------------------------------------- detection
+detect_esp() {
+  local m
+  if [[ -n $ESP ]]; then
+    mountpoint -q "$ESP" || die "$ESP is not a mount point."
+    return 0
+  fi
+  for m in /efi /boot/efi /boot; do
+    if mountpoint -q "$m" && [[ $(findmnt -no FSTYPE "$m") == vfat ]]; then
+      ESP=$m
+      return 0
+    fi
+  done
+  die "Could not find the ESP (vfat) at /efi, /boot/efi or /boot. Use --esp <path>."
+}
+
+esp_disk_part() {
+  local src name
+  src=$(findmnt -no SOURCE "$ESP")
+  name=$(basename "$(readlink -f "$src")")
+  ESP_PART=$(<"/sys/class/block/$name/partition")
+  ESP_DISK="/dev/$(lsblk -no PKNAME "$src" | head -n1)"
+}
+
+installed_loaders() {
+  local f
+  [[ -f $ESP/EFI/systemd/systemd-bootx64.efi ]] && echo systemd-boot
+  [[ -d $ESP/EFI/limine ]] && echo limine
+  [[ -d $ESP/EFI/refind ]] && echo refind
+  for f in "$ESP"/EFI/*/grubx64.efi; do
+    if [[ -f $f ]]; then echo grub; break; fi
+  done
+  return 0
+}
+
+current_loader() {
+  local cur line
+  cur=$(efibootmgr 2>/dev/null | awk '/^BootCurrent:/{print $2}') || true
+  if [[ -z $cur ]]; then echo unknown; return 0; fi
+  line=$(efibootmgr -v 2>/dev/null | grep -i "^Boot${cur}" || true)
+  case ${line,,} in
+    *grub*)    echo grub ;;
+    *systemd*) echo systemd-boot ;;
+    *limine*)  echo limine ;;
+    *refind*)  echo refind ;;
+    *)         echo unknown ;;
+  esac
+}
+
+get_cmdline() {
+  if [[ -s /etc/kernel/cmdline ]]; then
+    tr '\n' ' ' </etc/kernel/cmdline | sed -E 's/ +$//'
+  else
+    sed -E 's/(^| )(BOOT_IMAGE|initrd)=[^ ]*//g; s/^ +//; s/ +$//' /proc/cmdline
+  fi
+}
+
+list_kernels() {
+  local k
+  for k in /boot/vmlinuz-*; do
+    [[ -f $k ]] && echo "${k#/boot/vmlinuz-}"
+  done
+  return 0
+}
+
+ucode_images() {
+  local f
+  for f in amd-ucode.img intel-ucode.img; do
+    [[ -f /boot/$f ]] && echo "$f"
+  done
+  return 0
+}
+
+need_kernels_on_esp() {
+  [[ $ESP == /boot ]] && return 0
+  die "$1 needs the kernel/initramfs to live on the ESP, but the ESP is mounted at $ESP (not /boot).
+    Mount the ESP at /boot (the default CachyOS layout for systemd-boot/Limine),
+    or choose GRUB / rEFInd, which do not have this requirement."
+}
+
+# ---------------------------------------------------------------- NVRAM
+nvram_bootnums() {
+  # Print the BootXXXX numbers whose label is exactly $1
+  # (tolerates a tab or spaces before the device path).
+  efibootmgr | awk -v want="$1" '
+    $1 ~ /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?$/ {
+      num = substr($1, 5, 4)
+      rest = $0
+      sub(/^[^ \t]+[ \t]+/, "", rest)          # drop the "Boot0003*" field
+      n = length(want)
+      if (substr(rest, 1, n) != want) next
+      sep = substr(rest, n + 1, 1)
+      if (sep != "" && sep != " " && sep != "\t") next
+      tail = substr(rest, n + 1)
+      sub(/^[ \t]+/, "", tail)
+      # the remainder must be empty or a device path such as HD(1,GPT,...)
+      if (tail == "" || tail ~ /^[A-Za-z]+\(/) print num
+    }'
+}
+
+nvram_remove_by_pattern() {
+  local n
+  for n in $(efibootmgr -v | grep -iE "$1" | sed -nE 's/^Boot([0-9A-Fa-f]{4}).*/\1/p'); do
+    run efibootmgr -q -B -b "$n"
+  done
+}
+
+register_nvram() {
+  local label=$1 loader=$2 old
+  esp_disk_part
+  for old in $(nvram_bootnums "$label"); do
+    run efibootmgr -q -B -b "$old"
+  done
+  run efibootmgr -q --create --disk "$ESP_DISK" --part "$ESP_PART" \
+      --label "$label" --loader "$loader"
+}
+
+set_boot_first() {
+  local label=$1 num x order
+  local -a nums cur new
+  mapfile -t nums < <(nvram_bootnums "$label")
+  num=${nums[0]:-}
+  if [[ -z $num ]]; then
+    ((DRY_RUN)) || warn "Could not find the NVRAM entry '$label' to make it the default."
+    return 0
+  fi
+  order=$(efibootmgr | sed -n 's/^BootOrder: //p')
+  IFS=, read -ra cur <<<"$order"
+  new=("$num")
+  for x in "${cur[@]}"; do [[ $x == "$num" ]] || new+=("$x"); done
+  run efibootmgr -q -o "$(IFS=,; echo "${new[*]}")"
+}
+
+# ---------------------------------------------------------------- backup
+make_backup() {
+  local ts
+  ts=$(date +%Y%m%d-%H%M%S)
+  BACKUP_FILE="$BACKUP_ROOT/esp-$ts.tar"
+  info "Backing up the ESP → $BACKUP_FILE"
+  run mkdir -p "$BACKUP_ROOT"
+  run tar -C "$ESP" -cpf "$BACKUP_FILE" .
+  if ((!DRY_RUN)); then
+    efibootmgr -v >"$BACKUP_ROOT/efibootmgr-$ts.txt"
+    info "Boot variables saved to: $BACKUP_ROOT/efibootmgr-$ts.txt"
+  fi
+}
+
+# ---------------------------------------------------------------- config generation
+read_boot_inputs() {
+  CMDLINE=$(get_cmdline)
+  [[ $CMDLINE == *root=* ]] || die "Could not determine the root= parameter (check /etc/kernel/cmdline or /proc/cmdline)."
+  mapfile -t KERNELS < <(list_kernels)
+  ((${#KERNELS[@]})) || die "No kernel found at /boot/vmlinuz-*."
+  mapfile -t UCODES < <(ucode_images)
+}
+
+gen_sdboot_entries() {
+  local k u f
+  read_boot_inputs
+  for f in "$ESP"/loader/entries/cachyos-*.conf; do
+    [[ -f $f ]] && grep -qF "$MARKER" "$f" && run rm -f -- "$f"
+  done
+  for k in "${KERNELS[@]}"; do
+    if [[ ! -f /boot/initramfs-$k.img ]]; then
+      warn "Skipping $k: missing /boot/initramfs-$k.img"
+      continue
+    fi
+    {
+      echo "$MARKER"
+      echo "title   CachyOS ($k)"
+      echo "linux   /vmlinuz-$k"
+      for u in "${UCODES[@]}"; do echo "initrd  /$u"; done
+      echo "initrd  /initramfs-$k.img"
+      echo "options $CMDLINE"
+    } | write_file "$ESP/loader/entries/cachyos-$k.conf"
+  done
+  if [[ ! -f $ESP/loader/loader.conf ]]; then
+    write_file "$ESP/loader/loader.conf" <<EOF
+default cachyos-*
+timeout 5
+console-mode keep
+EOF
+  fi
+}
+
+gen_limine_conf() {
+  local k u
+  read_boot_inputs
+  {
+    echo "$MARKER"
+    echo "timeout: 5"
+    echo
+    for k in "${KERNELS[@]}"; do
+      [[ -f /boot/initramfs-$k.img ]] || continue
+      echo "/CachyOS ($k)"
+      echo "    protocol: linux"
+      echo "    path: boot():/vmlinuz-$k"
+      echo "    cmdline: $CMDLINE"
+      for u in "${UCODES[@]}"; do echo "    module_path: boot():/$u"; done
+      echo "    module_path: boot():/initramfs-$k.img"
+      echo
+    done
+  } | write_file "$ESP/limine.conf"
+}
+
+# ---------------------------------------------------------------- per-bootloader installers
+install_grub() {
+  pkg_install grub efibootmgr
+  run grub-install --target=x86_64-efi --efi-directory="$ESP" \
+      --bootloader-id="$GRUB_ID" --recheck
+  run grub-mkconfig -o /boot/grub/grub.cfg
+  set_boot_first "$GRUB_ID"
+}
+
+install_systemd_boot() {
+  need_kernels_on_esp systemd-boot
+  run bootctl --esp-path="$ESP" install
+  gen_sdboot_entries
+  run systemctl enable systemd-boot-update.service || true
+  set_boot_first "Linux Boot Manager"
+}
+
+install_limine() {
+  need_kernels_on_esp Limine
+  pkg_install limine efibootmgr
+  if ((!DRY_RUN)) && [[ ! -f /usr/share/limine/BOOTX64.EFI ]]; then
+    die "/usr/share/limine/BOOTX64.EFI not found after installing the limine package."
+  fi
+  run install -Dm644 /usr/share/limine/BOOTX64.EFI "$ESP/EFI/limine/BOOTX64.EFI"
+  gen_limine_conf
+  register_nvram "Limine" '\EFI\limine\BOOTX64.EFI'
+  set_boot_first "Limine"
+}
+
+install_refind() {
+  pkg_install refind efibootmgr
+  run refind-install
+  set_boot_first "rEFInd Boot Manager"
+}
+
+# ---------------------------------------------------------------- removing an old bootloader
+remove_loader() {
+  local lo=$1 f d
+  info "Removing $lo from the ESP and NVRAM (pacman packages are kept unless --purge)"
+  case $lo in
+    grub)
+      for f in "$ESP"/EFI/*/grubx64.efi; do
+        [[ -f $f ]] || continue
+        d=$(dirname "$f")
+        [[ $(basename "$d") == BOOT ]] && continue
+        run rm -rf -- "$d"
+      done
+      nvram_remove_by_pattern 'grubx64\.efi' ;;
+    systemd-boot)
+      run rm -rf -- "$ESP/EFI/systemd"
+      run systemctl disable systemd-boot-update.service || true
+      nvram_remove_by_pattern 'systemd-bootx64\.efi' ;;
+    limine)
+      run rm -rf -- "$ESP/EFI/limine" "$ESP/limine.conf"
+      nvram_remove_by_pattern 'limine' ;;
+    refind)
+      run rm -rf -- "$ESP/EFI/refind"
+      nvram_remove_by_pattern 'refind' ;;
+  esac
+}
+
+# Installed pacman packages that belong to a bootloader. This NEVER includes
+# "systemd" (bootctl lives in that package) or "efibootmgr".
+loader_packages() {
+  local p
+  local -a cand=()
+  case $1 in
+    grub)         cand=(grub grub-btrfs) ;;
+    systemd-boot) cand=(systemd-boot-manager) ;;
+    limine)       cand=(limine limine-entry-tool limine-mkinitcpio-hook limine-snapper-sync) ;;
+    refind)       cand=(refind) ;;
+  esac
+  for p in "${cand[@]}"; do
+    pacman -Qq "$p" >/dev/null 2>&1 && echo "$p"
+  done
+  return 0
+}
+
+purge_loader_packages() {
+  local lo=$1 i
+  local -a pk
+  mapfile -t pk < <(loader_packages "$lo")
+  if ((${#pk[@]} == 0)); then
+    info "No pacman packages of $lo to remove."
+    return 0
+  fi
+  info "Removing pacman packages of $lo: ${pk[*]}"
+  if ! run pacman -Rns --noconfirm "${pk[@]}"; then
+    warn "Removing them together failed, trying one by one."
+    for ((i = ${#pk[@]} - 1; i >= 0; i--)); do
+      run pacman -Rns --noconfirm "${pk[i]}" \
+        || warn "Could not remove '${pk[i]}' (another package may depend on it). Skipped."
+    done
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- commands
+cmd_status() {
+  need_uefi
+  detect_esp
+  echo "ESP:                 $ESP ($(findmnt -no SOURCE "$ESP"))"
+  echo "Current bootloader: $(current_loader)"
+  echo "Installed on ESP:   $(installed_loaders | paste -sd' ' -)"
+  echo "Secure Boot:        $(secure_boot_on && echo ON || echo off/unknown)"
+  echo "UEFI boot variables:"
+  efibootmgr | sed 's/^/  /'
+}
+
+cmd_switch() {
+  local target=${1:-} cur lo
+  [[ -n $target ]] || { usage; exit 1; }
+  [[ " ${TARGETS[*]} " == *" $target "* ]] || die "Invalid bootloader: '$target' (${TARGETS[*]})."
+  ((DRY_RUN)) || need_root
+  need_uefi
+  detect_esp
+  cur=$(current_loader)
+
+  info "ESP: $ESP | current: $cur | switching to: $target"
+  [[ $cur == "$target" ]] && warn "Already running $target; it will be reinstalled/updated."
+
+  if secure_boot_on; then
+    warn "Secure Boot is ON. An unsigned bootloader will not boot (sign it with sbctl or disable Secure Boot)."
+    confirm "Continue anyway?" || die "Aborted."
+  fi
+  confirm "This modifies the ESP and the UEFI boot variables. Continue?" || die "Aborted."
+
+  make_backup
+  info "Installing $target"
+  case $target in
+    grub)         install_grub ;;
+    systemd-boot) install_systemd_boot ;;
+    limine)       install_limine ;;
+    refind)       install_refind ;;
+  esac
+
+  if ((CLEANUP)); then
+    local -a olds=()
+    for lo in $(installed_loaders) "$cur"; do
+      [[ $lo == "$target" || $lo == unknown ]] && continue
+      [[ " ${olds[*]} " == *" $lo "* ]] || olds+=("$lo")
+    done
+    if ((${#olds[@]} == 0)); then
+      info "No old bootloader to remove."
+    else
+      warn "Will remove from the ESP/NVRAM: ${olds[*]}"
+      if ((PURGE)); then
+        for lo in "${olds[@]}"; do
+          warn "  pacman packages to be removed ($lo): $(loader_packages "$lo" | paste -sd' ' -)"
+        done
+      fi
+      if confirm "Proceed with the removal?"; then
+        for lo in "${olds[@]}"; do
+          remove_loader "$lo"
+          if ((PURGE)); then purge_loader_packages "$lo"; fi
+        done
+      fi
+    fi
+  fi
+
+  info "Done. Verify with: $PROG status"
+  info "Reboot to use $target. Backup: ${BACKUP_FILE:-none}"
+  if ((!CLEANUP)); then
+    info "The old bootloader is still on the ESP as a fallback (--cleanup removes it, --purge also removes its pacman packages)."
+  fi
+}
+
+cmd_regen() {
+  need_root
+  need_uefi
+  detect_esp
+  [[ $ESP == /boot ]] || return 0
+  if [[ -f $ESP/limine.conf ]] && grep -qF "$MARKER" "$ESP/limine.conf"; then
+    info "Updating limine.conf"
+    gen_limine_conf
+  fi
+  if grep -qsF "$MARKER" "$ESP"/loader/entries/cachyos-*.conf; then
+    info "Updating systemd-boot entries"
+    gen_sdboot_entries
+  fi
+  return 0
+}
+
+interactive() {
+  local t ans="" cl=()
+  need_uefi
+  detect_esp
+  cmd_status
+  echo
+  PS3="Choose the bootloader to switch to (number): "
+  select t in "${TARGETS[@]}" "Quit"; do
+    [[ $t == "Quit" ]] && exit 0
+    [[ -n $t ]] || continue
+    break
+  done
+  read -r -p "Remove the old bootloader from the ESP after switching? [y/N] " ans || true
+  if [[ ${ans,,} == y ]]; then
+    cl=(--cleanup)
+    ans=""
+    read -r -p "Also uninstall the old bootloader's pacman packages? [y/N] " ans || true
+    [[ ${ans,,} == y ]] && cl=(--purge)
+  fi
+  if [[ $EUID -ne 0 ]]; then
+    exec sudo "$0" switch "$t" "${cl[@]}"
+  fi
+  exec "$0" switch "$t" "${cl[@]}"
+}
+
+main() {
+  local -a pos=()
+  while (($#)); do
+    case $1 in
+      -y|--yes)     ASSUME_YES=1 ;;
+      -n|--dry-run) DRY_RUN=1 ;;
+      --cleanup)    CLEANUP=1 ;;
+      --purge)      PURGE=1; CLEANUP=1 ;;
+      --esp)        ESP=${2:?--esp needs a path}; shift ;;
+      --credits)    echo "$CREDITS"; exit 0 ;;
+      -h|--help)    usage; exit 0 ;;
+      -V|--version) echo "$PROG $VERSION"; exit 0 ;;
+      *)            pos+=("$1") ;;
+    esac
+    shift
+  done
+
+  case ${pos[0]:-} in
+    status) cmd_status ;;
+    switch) cmd_switch "${pos[1]:-}" ;;
+    regen)  cmd_regen ;;
+    backup) need_root; need_uefi; detect_esp; make_backup ;;
+    "")     interactive ;;
+    *)      usage; exit 1 ;;
+  esac
+}
+
+main "$@"

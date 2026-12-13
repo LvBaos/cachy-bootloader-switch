@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Graphical front-end for cachy-bootloader-switch (kdialog or zenity)
+# Author: LvBaos (https://github.com/LvBaos) — written with the assistance of Claude (Anthropic)
+# License: GPL-3.0-or-later
+CLI=/usr/bin/cachy-bootloader-switch
+TITLE="Bootloader Switcher"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+if have kdialog; then UI=kdialog
+elif have zenity; then UI=zenity
+else
+  for t in konsole alacritty foot xterm; do
+    have "$t" && exec "$t" -e sudo "$CLI"
+  done
+  echo "Install kdialog or zenity (or a terminal emulator) to use the graphical interface." >&2
+  exit 1
+fi
+
+ui_msg() {
+  if [[ $UI == kdialog ]]; then kdialog --title "$TITLE" --msgbox "$1"
+  else zenity --info --title "$TITLE" --text "$1" --width 440; fi
+}
+
+ui_yesno() {
+  if [[ $UI == kdialog ]]; then kdialog --title "$TITLE" --warningyesno "$1"
+  else zenity --question --title "$TITLE" --text "$1" --width 460; fi
+}
+
+ui_choice() {
+  local text=$1
+  if [[ $UI == kdialog ]]; then
+    kdialog --title "$TITLE" --radiolist "$text" \
+      grub "GRUB" on \
+      systemd-boot "systemd-boot" off \
+      limine "Limine" off \
+      refind "rEFInd" off
+  else
+    zenity --list --radiolist --title "$TITLE" --text "$text" \
+      --width 460 --height 320 \
+      --column "" --column "id" --column "Bootloader" \
+      --hide-column=2 --print-column=2 \
+      TRUE grub "GRUB" \
+      FALSE systemd-boot "systemd-boot" \
+      FALSE limine "Limine" \
+      FALSE refind "rEFInd"
+  fi
+}
+
+ui_options() {
+  local c1="Remove the old bootloader from the ESP and NVRAM"
+  local c2="Also uninstall the old bootloader's pacman packages (includes the option above)"
+  if [[ $UI == kdialog ]]; then
+    kdialog --title "$TITLE" --separate-output --checklist "$1" \
+      cleanup "$c1" off \
+      purge "$c2" off
+  else
+    zenity --list --checklist --title "$TITLE" --text "$1" \
+      --width 600 --height 320 \
+      --column "" --column "id" --column "Option" \
+      --hide-column=2 --print-column=2 --separator=$'\n' \
+      FALSE cleanup "$c1" \
+      FALSE purge "$c2"
+  fi
+}
+
+ui_textbox() {
+  if [[ $UI == kdialog ]]; then kdialog --title "$TITLE" --textbox "$1" 720 460
+  else zenity --text-info --title "$TITLE" --filename="$1" --width 720 --height 460; fi
+}
+
+current=$(NO_COLOR=1 "$CLI" status 2>/dev/null | sed -n 's/^Current bootloader: *//p')
+current=${current:-unknown}
+
+choice=$(ui_choice "Current bootloader: $current
+
+Choose the bootloader to switch to:") || exit 0
+[[ -n $choice ]] || exit 0
+
+ui_yesno "Switch to: $choice
+
+The ESP is backed up automatically to /var/backups/cachy-bootloader-switch before any change.
+Continue?" || exit 0
+
+opts=$(ui_options "Cleanup options for the old bootloader.
+Leave both unchecked to keep it as a fallback (recommended).") || exit 0
+
+args=(switch "$choice" --yes)
+if grep -qx purge <<<"$opts"; then
+  args+=(--purge)
+elif grep -qx cleanup <<<"$opts"; then
+  args+=(--cleanup)
+fi
+
+log=$(mktemp /tmp/cachy-bootloader-switch.XXXXXX.log)
+have notify-send && notify-send "$TITLE" "Switching to $choice…"
+
+pkexec "$CLI" "${args[@]}" >"$log" 2>&1
+rc=$?
+
+if [[ $rc -eq 126 || $rc -eq 127 ]]; then
+  ui_msg "Authentication cancelled — nothing was changed."
+  rm -f "$log"
+  exit 0
+fi
+
+ui_textbox "$log"
+if [[ $rc -eq 0 ]]; then
+  ui_msg "Done. Reboot to use $choice."
+else
+  ui_msg "Something went wrong (exit code $rc). See the log: $log"
+fi

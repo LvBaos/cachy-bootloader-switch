@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bootloader Switcher
+Name[vi]=Đổi Bootloader
+Comment=Switch between GRUB, systemd-boot, Limine and rEFInd
+Comment[vi]=Chuyển đổi giữa GRUB, systemd-boot, Limine và rEFInd
+Exec=cachy-bootloader-switch-gui
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Settings;
